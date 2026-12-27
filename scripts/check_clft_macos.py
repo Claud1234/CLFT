@@ -106,7 +106,8 @@ def train_stage(run):
                    for value in fusion['max_logit_change_when_zeroed'].values()):
             raise RuntimeError('Zeroing a sensor failed to change fusion predictions')
         epoch = config['General']['epochs'] - 1
-        save_model_dict(config, epoch, trainer.model, 'cross_fusion', trainer.optimizer)
+        save_model_dict(config, epoch, trainer.model, 'cross_fusion', trainer.optimizer,
+                        early_stopping=trainer.early_stopping, epoch_metrics=trainer.epoch_metrics)
         write_json(run / 'training.json', {'status': 'passed', 'device': str(trainer.device),
                    'parameters': sum(p.numel() for p in trainer.model.parameters()),
                    'dtype': str(head.dtype), 'epochs': config['General']['epochs'],

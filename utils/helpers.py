@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os
+import math
+from pathlib import Path
+
 import cv2
 import torch
 import numpy as np
@@ -20,28 +22,6 @@ This (`class_values`) assigns a specific class label to each of the classes.
 For example, `vehicle=0`, `human=1`, and so on.
 """
 class_values = [ALL_CLASSES.index(cls.lower()) for cls in ALL_CLASSES]
-
-
-def creat_dir(config):
-    logdir_rgb = config['Log']['logdir_rgb']
-    logdir_lidar = config['Log']['logdir_lidar']
-    logdir_fusion = config['Log']['logdir_fusion']
-    if not os.path.exists(logdir_rgb):
-        os.makedirs(logdir_rgb)
-        print(f'Making log directory {logdir_rgb}...')
-    if not os.path.exists(logdir_lidar):
-        os.makedirs(logdir_lidar)
-        print(f'Making log directory {logdir_lidar}...')
-    if not os.path.exists(logdir_fusion):
-        os.makedirs(logdir_fusion)
-        print(f'Making log directory {logdir_fusion}...')
-
-    if not os.path.exists(logdir_rgb + 'progress_save'):
-        os.makedirs(logdir_rgb + 'progress_save')
-    if not os.path.exists(logdir_lidar + 'progress_save'):
-        os.makedirs(logdir_lidar + 'progress_save')
-    if not os.path.exists(logdir_fusion + 'progress_save'):
-        os.makedirs(logdir_fusion + 'progress_save')
 
 
 def waymo_anno_class_relabel(annotation):
@@ -116,35 +96,21 @@ def image_overlay(image, segmented_image):
     return image
 
 
-def save_model_dict(config, epoch, model, modality, optimizer, save_check=False):
-    sensor_modality = modality
-    creat_dir(config)
-    if save_check is False:
-        if sensor_modality == 'rgb':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_rgb']+f"checkpoint_{epoch}.pth")
-        elif sensor_modality == 'lidar':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_lidar']+f"checkpoint_{epoch}.pth")
-        elif sensor_modality == 'cross_fusion':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_fusion']+f"checkpoint_{epoch}.pth")
-    else:
-        if sensor_modality == 'rgb':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_rgb']+'progress_save/'+f"checkpoint_{epoch}.pth")
-        elif sensor_modality == 'lidar':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_lidar'] + 'progress_save/' + f"checkpoint_{epoch}.pth")
-        elif sensor_modality == 'cross_fusion':
-            torch.save({'epoch': epoch,
-                        'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict()},
-                       config['Log']['logdir_fusion'] + 'progress_save/' + f"checkpoint_{epoch}.pth")
+def save_model_dict(config, epoch, model, modality, optimizer, save_check=False, *,
+                    early_stopping, epoch_metrics):
+    """Save model, optimizer and stopping history from the same validation epoch."""
+    log_key = 'logdir_fusion' if modality == 'cross_fusion' else f'logdir_{modality}'
+    directory = Path(config['Log'][log_key])
+    if save_check:
+        directory /= 'progress_save'
+    directory.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        'epoch': epoch,
+        'epoch_metrics': epoch_metrics,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'early_stopping_state_dict': early_stopping.state_dict(),
+    }, directory / f'checkpoint_{epoch}.pth')
 
 
 def adjust_learning_rate_clft(config, optimizer, epoch):
@@ -198,29 +164,81 @@ def adjust_learning_rate_clfcn(config, optimizer, epoch):
 #     return lr
 
 
-class EarlyStopping(object):
-    def __init__(self, config):
-        self.patience = config['General']['early_stop_patience']
-        self.config = config
-        self.min_param = None
-        self.early_stop_trigger = False
-        self.count = 0
+class EarlyStopping:
+    """Track validation records for all metrics, with patience for the selected one."""
 
-    def __call__(self, valid_param, epoch, model, modality, optimizer):
-        if self.min_param is None:
-            self.min_param = valid_param
-        elif valid_param <= self.min_param:
-            self.count += 1
-            print(f'Early Stopping Counter: {self.count} of {self.patience}')
-            if self.count >= self.patience:
-                self.early_stop_trigger = True
-                print('Saving model for last epoch...')
-                save_model_dict(self.config, epoch, model, modality, optimizer, True)
-                print('Saving Model Complete')
-                print('Early Stopping Triggered!')
+    # Checkpoint field -> validation metric. Config switches use the resume_ prefix.
+    metrics = {'best_vehicle_iou': 'vehicle_iou',
+               'best_human_iou': 'human_iou',
+               'lowest_overall_loss': 'loss'}
+
+    def __init__(self, config):
+        general = config['General']
+        self.patience = general['early_stop_patience']
+        self.count = 0
+        self.records = dict.fromkeys(self.metrics.values())
+        options = {key: general.get('resume_' + key, False) for key in self.metrics}
+        self.legacy_baseline = None
+        # Older configs had only a nullable numeric vehicle IoU baseline.
+        if ('resume_best_human_iou' not in general and 'resume_lowest_overall_loss' not in general
+                and not isinstance(general.get('resume_best_vehicle_iou'), bool)):
+            self.legacy_baseline = general.get('resume_best_vehicle_iou')
+            self.monitor = 'vehicle_iou'
         else:
-            print(f'Vehicle IoU increased from {self.min_param:.4f} ' + f'to {valid_param:.4f}')
-            self.min_param = valid_param
-            save_model_dict(self.config, epoch, model, modality, optimizer)
-            print('Saving Model...')
-            self.count = 0
+            if not all(isinstance(value, bool) for value in options.values()) or sum(options.values()) != 1:
+                raise ValueError('Set exactly one of resume_best_vehicle_iou, resume_best_human_iou, '
+                                 'resume_lowest_overall_loss to true and the others to false.')
+            self.monitor = next(self.metrics[key] for key, enabled in options.items() if enabled)
+
+    @property
+    def best(self):
+        return self.records[self.monitor]
+
+    @property
+    def should_stop(self):
+        return self.count > 0 and self.count >= self.patience
+
+    def state_dict(self):
+        return {'monitor': self.monitor, 'count': self.count,
+                **{key: self.records[metric] for key, metric in self.metrics.items()}}
+
+    def load_state_dict(self, state, valid=None):
+        """Old checkpoints tracked only vehicle IoU, sometimes with epoch metrics."""
+        valid = valid or {}
+        for key, metric in self.metrics.items():
+            value = state.get(key)
+            if value is None:
+                value = valid.get(metric)
+            if value is not None and math.isfinite(value):
+                self.records[metric] = self._score(metric, value)
+
+        previous = state.get('monitor', 'vehicle_iou')
+        self.count = 0
+        if previous == self.monitor and self.best is not None:
+            count = state.get('count', 0)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise ValueError('Early stopping count must be a nonnegative integer')
+            self.count = count
+
+    @staticmethod
+    def _score(metric, value):
+        if not math.isfinite(value) or value < 0 or (metric != 'loss' and value > 1):
+            raise ValueError(f'Invalid validation {metric}: {value}')
+        return value if metric == 'loss' else round(value, 4)
+
+    def update(self, valid):
+        """Update all records before saving. Only the chosen metric controls patience."""
+        improved = False
+        for metric in self.metrics.values():
+            value = valid[metric]
+            # An absent class may have undefined IoU while another metric is monitored.
+            if metric != self.monitor and not math.isfinite(value):
+                continue
+            score = self._score(metric, value)
+            best = self.records[metric]
+            if best is None or (score < best if metric == 'loss' else score > best):
+                self.records[metric] = score
+                if metric == self.monitor:
+                    improved = True
+        self.count = 0 if improved else self.count + 1
+        return improved

@@ -6,6 +6,7 @@ Model evaluation metrics Python scripts
 Created on June 18th, 2021
 '''
 import torch
+import torch.nn.functional as F
 import numpy as np
 
 '''
@@ -24,6 +25,39 @@ precision(2) = d / (c + d)
 recall(1) = a / (a + c)
 recall(2) = d / (b + d)
 '''
+
+
+class EpochMetrics:
+    """Accumulate vehicle and human metrics without retaining any training graphs."""
+
+    def __init__(self):
+        self.batches = 0
+        self.loss = 0.0
+        self.overlap = self.labels = self.union = self.class_loss = 0
+
+    @torch.no_grad()
+    def update(self, loss, heads, anno, overlap, labels, union):
+        self.batches += 1
+        self.loss += loss.item()
+        self.overlap += overlap
+        self.labels += labels
+        self.union += union
+        # Per-class means exclude the class weights used by the training objective.
+        # Sum over the same heads as the total loss, then count each pixel once.
+        pixel_loss = sum(F.cross_entropy(head, anno, reduction='none') for head in heads)
+        self.class_loss += torch.stack([
+            (pixel_loss * (anno == cls)).sum() for cls in (1, 2)
+        ])
+
+    def compute(self):
+        result = {'loss': self.loss / self.batches}
+        iou = (self.overlap / self.union).tolist()
+        class_loss = (self.class_loss / self.labels.clamp_min(1)).tolist()
+        counts = self.labels.tolist()
+        for index, name in enumerate(('vehicle', 'human')):
+            result[f'{name}_iou'] = iou[index]
+            result[f'{name}_loss'] = class_loss[index] if counts[index] else None
+        return result
 
 
 def _class_counts(values, num_classes):

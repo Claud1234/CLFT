@@ -5,12 +5,11 @@ import sys
 import torch
 import torch.nn as nn
 from tqdm import tqdm
-from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
 
 from clfcn.fusion_net import FusionNet
 from utils.metrics import find_overlap
-from utils.metrics import find_overlap_1
+from utils.metrics import EpochMetrics
 from clft.clft import CLFT
 from utils.helpers import EarlyStopping
 from utils.helpers import save_model_dict
@@ -25,6 +24,9 @@ class Trainer(object):
         self.config = config
         self.args = args
         self.finished_epochs = 0
+        self.early_stopping = EarlyStopping(config)
+        print(f'Early stopping metric: validation {self.early_stopping.monitor}')
+        self.epoch_metrics = None
         self.device = resolve_device(self.config['General'].get('device', 'auto'))
         print("device: %s" % self.device)
 
@@ -74,7 +76,7 @@ class Trainer(object):
         if self.config['General']['resume_training'] is True:
             print('Resume training...')
             model_path = self.config['General']['resume_training_model_path']
-            # Load on CPU first so CUDA checkpoints are portable to Apple Metal.
+            # Stage on CPU before copying the state to the selected device.
             checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
 
             if self.config['General']['reset_lr'] is True:
@@ -82,7 +84,10 @@ class Trainer(object):
                 self.finished_epochs = 0
             else:
                 self.finished_epochs = checkpoint['epoch'] + 1
-                print( f"Finished epochs in previous training: {self.finished_epochs}")
+                print(f"Finished epochs in previous training: {self.finished_epochs}")
+                self.early_stopping.load_state_dict(
+                    checkpoint.get('early_stopping_state_dict', {}),
+                    checkpoint.get('epoch_metrics', {}).get('valid'))
 
             if self.config['General']['epochs'] <= self.finished_epochs:
                 print('Current epochs amount is smaller than finished epochs!!!')
@@ -99,260 +104,107 @@ class Trainer(object):
 
         self.writer = SummaryWriter(log_dir=config['General'].get('tensorboard_logdir'))
 
+    def _training_epochs(self, validate, valid_dataloader, modality):
+        stopping = self.early_stopping
+        general = self.config['General']
+        if self.finished_epochs:
+            if stopping.best is None:
+                if stopping.legacy_baseline is not None:
+                    stopping.load_state_dict({
+                        'best_vehicle_iou': stopping.legacy_baseline,
+                        'count': general.get('resume_early_stop_count', 0),
+                    })
+                else:
+                    print(f'No saved {stopping.monitor}. Validating the resumed model '
+                          'once to establish a baseline.')
+                    stopping.update(validate(valid_dataloader, modality))
+            print(f'Resumed best validation {stopping.monitor}: {stopping.best:.8g}, '
+                  f'early stopping counter: {stopping.count}/{stopping.patience}')
+            if stopping.should_stop:
+                print('Early stopping patience already reached in the checkpoint.')
+                return range(0)
+        return range(self.finished_epochs, general['epochs'])
+
+    def _finish_epoch(self, epoch, modality, train, valid):
+        self.epoch_metrics = {'train': train, 'valid': valid}
+        for tag, key in [('Loss', 'loss'), ('Vehicle_IoU', 'vehicle_iou'), ('Human_IoU', 'human_iou')]:
+            self.writer.add_scalars(tag, {'train': train[key], 'valid': valid[key]}, epoch)
+        self.writer.flush()
+
+        stopping = self.early_stopping
+        improved = stopping.update(valid)
+        if improved:
+            print(f'New best validation {stopping.monitor}: {stopping.best:.8g}')
+            save_model_dict(self.config, epoch, self.model, modality, self.optimizer,
+                            early_stopping=stopping, epoch_metrics=self.epoch_metrics)
+        else:
+            print(f'Early Stopping Counter: {stopping.count} of {stopping.patience}')
+
+        if stopping.should_stop or (epoch + 1) % self.config['General']['save_epoch'] == 0:
+            save_model_dict(self.config, epoch, self.model, modality, self.optimizer,
+                            save_check=True, early_stopping=stopping, epoch_metrics=self.epoch_metrics)
+        if stopping.should_stop:
+            print('Early Stopping Triggered!')
+        return stopping.should_stop
+
     def train_clft(self, train_dataloader, valid_dataloader, modal):
-        """
-        The training of one epoch
-        """
-        epochs = self.config['General']['epochs']
-        modality = modal
-        early_stopping = EarlyStopping(self.config)
-        self.model.train()
-        for epoch in range(self.finished_epochs, epochs):
-            lr = adjust_learning_rate_clft(self.config, self.optimizer_clft, epoch)
-            print('Epoch: {:.0f}, LR: {:.6f}'.format(epoch, lr))
-            self.model.train()
-            print('Training...')
-            train_loss = 0.0
-            overlap_cum, pred_cum, label_cum, union_cum = 0, 0, 0, 0
-            progress_bar = tqdm(train_dataloader)
-            for i, batch in enumerate(progress_bar):
-                batch['rgb'] = batch['rgb'].to(self.device, non_blocking=True)
-                batch['lidar'] = batch['lidar'].to(self.device, non_blocking=True)
-                batch['anno'] = batch['anno'].to(self.device, non_blocking=True)
-
-                self.optimizer_clft.zero_grad()
-
-                _, output_seg = self.model(batch['rgb'], batch['lidar'], modality)
-
-                # 1xHxW -> HxW
-                output_seg = output_seg.squeeze(1)
-                anno = batch['anno']
-
-                batch_overlap, batch_pred, batch_label, batch_union = find_overlap(self.nclasses, output_seg, anno)
-                overlap_cum += batch_overlap
-                pred_cum += batch_pred
-                label_cum += batch_label
-                union_cum += batch_union
-
-                loss = self.criterion(output_seg, batch['anno'])
-                # w_rgb = 1.1
-                # w_lid = 0.9
-                # loss = w_rgb*loss_rgb + w_lid*loss_lidar + loss_fusion
-
-                train_loss += loss.item()
-                loss.backward()
-                self.optimizer_clft.step()
-                progress_bar.set_description(f'CLFT train loss:{loss:.4f}')
-
-            # The IoU of one epoch
-            train_epoch_IoU = overlap_cum / union_cum
-            print(f'Training vehicles IoU for Epoch: {train_epoch_IoU[0]:.4f}')
-            print(f'Training human IoU for Epoch: {train_epoch_IoU[1]:.4f}')
-            # The loss_rgb of one epoch
-            train_epoch_loss = train_loss / (i + 1)
-            print(f'Average Training Loss for Epoch: {train_epoch_loss:.4f}')
-
-            valid_epoch_loss, valid_epoch_IoU = self.validate_clft(valid_dataloader, modality)
-
-            # Plot the train and validation loss in Tensorboard
-            self.writer.add_scalars('Loss', {'train': train_epoch_loss,
-                                        'valid': valid_epoch_loss}, epoch)
-            # Plot the train and validation IoU in Tensorboard
-            self.writer.add_scalars('Vehicle_IoU', {'train': train_epoch_IoU[0],
-                                               'valid': valid_epoch_IoU[0]}, epoch)
-            self.writer.add_scalars('Human_IoU', {'train': train_epoch_IoU[1],
-                                             'valid': valid_epoch_IoU[1]}, epoch)
-            self.writer.flush()
-
-            early_stop_index = round(valid_epoch_IoU[0].item(), 4)
-            early_stopping(early_stop_index, epoch, self.model, modality, self.optimizer_clft)
-            save_epoch = self.config['General']['save_epoch']
-            if (epoch + 1) % save_epoch == 0 and epoch > 0:
-                print(f'Saving model for every {save_epoch} epochs...')
-                save_model_dict(self.config, epoch, self.model, modality, self.optimizer_clft, True)
-                print('Saving Model Complete')
-            if early_stopping.early_stop_trigger is True:
-                break
-        print('Training Complete')
+        self._train(train_dataloader, valid_dataloader, modal, self.validate_clft,
+                    adjust_learning_rate_clft)
 
     def validate_clft(self, valid_dataloader, modal):
-        """
-            The validation of one epoch
-        """
-        self.model.eval()
-        print('Validating...')
-        valid_loss = 0.0
-        overlap_cum, pred_cum, label_cum, union_cum = 0, 0, 0, 0
-        with torch.no_grad():
-            progress_bar = tqdm(valid_dataloader)
-            for i, batch in enumerate(progress_bar):
-                batch['rgb'] = batch['rgb'].to(self.device, non_blocking=True)
-                batch['lidar'] = batch['lidar'].to(self.device, non_blocking=True)
-                batch['anno'] = batch['anno'].to(self.device, non_blocking=True)
-
-                _, output_seg = self.model(batch['rgb'], batch['lidar'], modal)
-                # 1xHxW -> HxW
-                output_seg = output_seg.squeeze(1)
-                anno = batch['anno']
-
-                batch_overlap, batch_pred, batch_label, batch_union = find_overlap(self.nclasses, output_seg, anno)
-
-                overlap_cum += batch_overlap
-                pred_cum += batch_pred
-                label_cum += batch_label
-                union_cum += batch_union
-
-                loss = self.criterion(output_seg, batch['anno'])
-                valid_loss += loss.item()
-                progress_bar.set_description(f'valid fusion loss: {loss:.4f}')
-        # The IoU of one epoch
-        valid_epoch_IoU = overlap_cum / union_cum
-        print(f'Validation vehicles IoU for Epoch: {valid_epoch_IoU[0]:.4f}')
-        print(f'Validation human IoU for Epoch: {valid_epoch_IoU[1]:.4f}')
-        # The loss_rgb of one epoch
-        valid_epoch_loss = valid_loss / (i + 1)
-        print(f'Average Validation Loss for Epoch: {valid_epoch_loss:.4f}')
-
-        return valid_epoch_loss, valid_epoch_IoU
+        return self._run_epoch(valid_dataloader, modal, training=False)
 
     def train_clfcn(self, train_dataloader, valid_dataloader, modal):
-        """
-        The training of one epoch
-        """
-        epochs = self.config['General']['epochs']
-        modality = modal
-        early_stopping = EarlyStopping(self.config)
-        self.model.train()
-        for epoch in range(self.finished_epochs, epochs):
-            lr = adjust_learning_rate_clfcn(self.config, self.optimizer_clfcn, epoch)
-            print('Epoch: {:.0f}, LR: {:.6f}'.format(epoch, lr))
-            self.model.train()
-            print('Training...')
-            train_loss = 0.0
-            overlap_cum, pred_cum, label_cum, union_cum = 0, 0, 0, 0
-            progress_bar = tqdm(train_dataloader)
-            for i, batch in enumerate(progress_bar):
-                batch['rgb'] = batch['rgb'].to(self.device, non_blocking=True)
-                batch['lidar'] = batch['lidar'].to(self.device, non_blocking=True)
-                batch['anno'] = batch['anno'].to(self.device, non_blocking=True)
+        self._train(train_dataloader, valid_dataloader, modal, self.validate_clfcn,
+                    adjust_learning_rate_clfcn)
 
-                self.optimizer_clfcn.zero_grad()
-                outputs = self.model(batch['rgb'], batch['lidar'], modality)
+    def validate_clfcn(self, valid_dataloader, modal):
+        return self._run_epoch(valid_dataloader, modal, training=False)
 
-                output = outputs[modality]
-                annotation = batch['anno']
-
-                batch_overlap, batch_pred, batch_label, batch_union = find_overlap(self.nclasses, output, annotation)
-                overlap_cum += batch_overlap
-                pred_cum += batch_pred
-                label_cum += batch_label
-                union_cum += batch_union
-
-                if modality == 'rgb':
-                    loss_rgb = self.criterion(outputs['rgb'], batch['anno'])
-                    train_loss += loss_rgb.item()
-                    loss_rgb.backward()
-                    self.optimizer_clfcn.step()
-                    progress_bar.set_description(f'train rgb loss:{loss_rgb:.4f}')
-
-                elif modality == 'lidar':
-                    loss_lidar = self.criterion(outputs['lidar'], batch['anno'])
-                    train_loss += loss_lidar.item()
-                    loss_lidar.backward()
-                    self.optimizer_clfcn.step()
-                    progress_bar.set_description(f'train lidar loss:{loss_lidar:.4f}')
-
-                elif modality == 'cross_fusion':
-                    loss_rgb = self.criterion(outputs['rgb'], batch['anno'])
-                    loss_lidar = self.criterion(outputs['lidar'], batch['anno'])
-                    loss_fusion = self.criterion(outputs['cross_fusion'], batch['anno'])
-                    loss_all = loss_rgb + loss_lidar + loss_fusion
-                    train_loss += loss_all.item()
-                    loss_all.backward()
-                    self.optimizer_clfcn.step()
-                    progress_bar.set_description(f'train fusion loss:{loss_all:.4f}')
-
-            # The IoU of one epoch
-            train_epoch_IoU = overlap_cum / union_cum
-            print( f'Training IoU of vehicles for Epoch: {train_epoch_IoU[0]:.4f}')
-            print(f'Training IoU of human for Epoch: {train_epoch_IoU[1]:.4f}')
-            # The loss_rgb of one epoch
-            train_epoch_loss = train_loss / (i+1)
-            print(f'Average Training Loss for Epoch: {train_epoch_loss:.4f}')
-
-            valid_epoch_loss, valid_epoch_IoU = self.validate_clfcn(valid_dataloader, modality)
-
-            # Plot the train and validation loss in Tensorboard
-            self.writer.add_scalars('Loss', {'train': train_epoch_loss,
-                                        'valid': valid_epoch_loss}, epoch)
-            # Plot the train and validation IoU in Tensorboard
-            self.writer.add_scalars('Vehicle_IoU', {'train': train_epoch_IoU[0],
-                                               'valid': valid_epoch_IoU[0]}, epoch)
-            self.writer.add_scalars('Human_IoU', {'train': train_epoch_IoU[1],
-                                             'valid': valid_epoch_IoU[1]}, epoch)
-            self.writer.flush()
-
-            early_stop_index = round(valid_epoch_IoU[0].item(), 4)
-            early_stopping(early_stop_index, epoch, self.model, modality, self.optimizer_clfcn)
-            save_epoch = self.config['General']['save_epoch']
-            if (epoch + 1) % save_epoch == 0 and epoch > 0:
-                print(f'Saving model for every {save_epoch} epochs...')
-                save_model_dict(self.config, epoch, self.model, modality, self.optimizer_clfcn, True)
-                print('Saving Model Complete')
-            if early_stopping.early_stop_trigger is True:
+    def _train(self, train_dataloader, valid_dataloader, modality, validate, adjust_lr):
+        for epoch in self._training_epochs(validate, valid_dataloader, modality):
+            lr = adjust_lr(self.config, self.optimizer, epoch)
+            print(f'Epoch: {epoch}, LR: {lr:.6f}')
+            train = self._run_epoch(train_dataloader, modality, training=True)
+            valid = validate(valid_dataloader, modality)
+            if self._finish_epoch(epoch, modality, train, valid):
                 break
         print('Training Complete')
 
-    def validate_clfcn(self, valid_dataloader, modal):
-        """
-        The validation of one epoch
-        """
-        self.model.eval()
-        print('Validating...')
-        modality = modal
-        valid_loss = 0.0
-        overlap_cum, pred_cum, label_cum, union_cum = 0, 0, 0, 0
-        with torch.no_grad():
-            progress_bar = tqdm(valid_dataloader)
-            for i, batch in enumerate(progress_bar):
-                batch['rgb'] = batch['rgb'].to(self.device, non_blocking=True)
-                batch['lidar'] = batch['lidar'].to(self.device, non_blocking=True)
-                batch['anno'] = batch['anno'].to(self.device, non_blocking=True)
+    def _run_epoch(self, dataloader, modality, training):
+        phase = 'Training' if training else 'Validation'
+        print(f'{phase}...')
+        self.model.train(training)
+        metrics = EpochMetrics()
+        progress_bar = tqdm(dataloader)
+        with torch.set_grad_enabled(training):
+            for batch in progress_bar:
+                rgb = batch['rgb'].to(self.device, non_blocking=True)
+                lidar = batch['lidar'].to(self.device, non_blocking=True)
+                anno = batch['anno'].to(self.device, non_blocking=True)
 
-                outputs = self.model(batch['rgb'], batch['lidar'], modality)
+                if training:
+                    self.optimizer.zero_grad()
+                outputs = self.model(rgb, lidar, modality)
+                if self.args.backbone == 'clft':
+                    prediction = outputs[1].squeeze(1)
+                    heads = (prediction,)
+                else:
+                    prediction = outputs[modality]
+                    # CLFCN fusion optimizes all three heads, but scores the fused prediction.
+                    heads = ((outputs['rgb'], outputs['lidar'], prediction)
+                             if modality == 'cross_fusion' else (prediction,))
 
-                output = outputs[modality]
-                annotation = batch['anno']
-                batch_overlap, batch_pred, batch_label, batch_union = find_overlap(self.nclasses, output, annotation)
+                loss = sum(self.criterion(head, anno) for head in heads)
+                overlap, _, labels, union = find_overlap(self.nclasses, prediction, anno)
+                metrics.update(loss, heads, anno, overlap, labels, union)
+                if training:
+                    loss.backward()
+                    self.optimizer.step()
+                progress_bar.set_description(f'{phase} {modality} loss: {loss:.4f}')
 
-                overlap_cum += batch_overlap
-                pred_cum += batch_pred
-                label_cum += batch_label
-                union_cum += batch_union
-
-                if modality == 'rgb':
-                    loss_rgb = self.criterion(outputs['rgb'], batch['anno'])
-                    valid_loss += loss_rgb.item()
-                    progress_bar.set_description(f'valid rgb loss:{loss_rgb:.4f}')
-
-                elif modality == 'lidar':
-                    loss_lidar = self.criterion(outputs['lidar'], batch['anno'])
-                    valid_loss += loss_lidar.item()
-                    progress_bar.set_description(f'valid lidar loss:{loss_lidar:.4f}')
-
-                elif modality == 'cross_fusion':
-                    loss_rgb = self.criterion(outputs['rgb'], batch['anno'])
-                    loss_lidar = self.criterion(outputs['lidar'], batch['anno'])
-                    loss_fusion = self.criterion(outputs['cross_fusion'], batch['anno'])
-                    loss_all = loss_rgb + loss_lidar + loss_fusion
-                    valid_loss += loss_all.item()
-                    progress_bar.set_description(f'valid fusion loss:{loss_all:.4f}')
-        # The IoU of one epoch
-        valid_epoch_IoU = overlap_cum / union_cum
-        print(f'Validatoin IoU of vehicles for Epoch: {valid_epoch_IoU[0]:.4f}')
-        print(f'Validatoin IoU of human for Epoch: {valid_epoch_IoU[1]:.4f}')
-        # The loss_rgb of one epoch
-        valid_epoch_loss = valid_loss / (i+1)
-        print(f'Average Validation Loss for Epoch: {valid_epoch_loss:.4f}')
-
-        return valid_epoch_loss, valid_epoch_IoU
+        result = metrics.compute()
+        print(f"{phase} vehicles IoU for Epoch: {result['vehicle_iou']:.4f}")
+        print(f"{phase} human IoU for Epoch: {result['human_iou']:.4f}")
+        print(f"Average {phase} Loss for Epoch: {result['loss']:.4f}")
+        return result
